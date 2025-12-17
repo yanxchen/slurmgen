@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+"""
+slurmgen: An interactive Slurm job script generator.
+
+__license__ = "MIT"
+__version__ = "0.1"
+
+Requirements:
+    - Slurm (sinfo, sacctmgr)
+    - Python 3.6 or higher
+      - argparse
+      - subprocess
+
+Usage: slurmgen <path_to_output_file> (optional)
+
+if output_file is not specified, the script will be saved as "slurm_job_example.sh" in current directory
+e.g. > slurmgen my_job.sh (save generated script as my_job.sh to current directory)
+     > slurmgen /path/to/my_job.sh (save generated script as my_job.sh to /path/to/ directory)
+"""
+import curses
+import sys
+import argparse
+import subprocess
+import os
+
+# Get Slurm data
+
+def get_slurm_partitions():
+    """
+    Get Slurm partitions using `sinfo` with Idle/Total counts and TimeLimit
+    """
+    try:
+        # sinfo -h -o "%P %F %l"
+        output = subprocess.check_output(["sinfo", "-h", "-o", "%P %F %l"], universal_newlines=True)
+        
+        stats = {} 
+        
+        for line in output.splitlines():
+            line = line.strip()
+            if not line: continue
+            parts = line.split()
+            if len(parts) < 3: continue
+            
+            raw_name = parts[0]
+            node_state_str = parts[1]
+            time_str = parts[2]
+            
+            name = raw_name.replace("*", "") 
+            
+            idle = 0
+            total = 0
+            
+            try:
+                counts = [int(x) for x in node_state_str.split('/')]
+                if len(counts) == 4:
+                    idle = counts[1]
+                    total = counts[3]
+            except ValueError:
+                pass
+            
+            if name not in stats:
+                stats[name] = {'idle': 0, 'total': 0, 'time': time_str}
+            
+            stats[name]['idle'] += idle
+            stats[name]['total'] += total
+            stats[name]['time'] = time_str
+                
+        if not stats: return []
+        
+        max_name_len = max(len(n) for n in stats.keys())
+        max_time_len = max(len(s['time']) for s in stats.values())
+        
+        results = []
+        for name in sorted(stats.keys()):
+            idle = stats[name]['idle']
+            total = stats[name]['total']
+            time_val = stats[name]['time']
+            
+            left = name
+            right = "({:>3}/{:>3}) {:>{}}".format(idle, total, time_val, max_time_len)
+            results.append(((left, right), name))
+            
+        return results
+        
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return []
+
+def get_slurm_accounts():
+    """
+    Get available accounts using sacctmgr.
+    """
+    try:
+        user = os.getenv("USER")
+        
+        real_partitions = set()
+        try:
+            sinfo_out = subprocess.check_output(["sinfo", "-h", "-o", "%P"], universal_newlines=True)
+            for line in sinfo_out.splitlines():
+                part = line.strip().replace("*", "")
+                if part:
+                    real_partitions.add(part)
+        except:
+            return []
+
+        cmd = ["sacctmgr", "show", "user", user, "-n", "-s", "-p", "format=Account,Partition"]
+        output = subprocess.check_output(cmd, universal_newlines=True)
+        
+        valid_accounts = set()
+        
+        # filter accounts with no partitions
+        for line in output.splitlines():
+            line = line.strip()
+            if not line: continue
+            
+            # account|partition|
+            parts = line.split('|')
+            if len(parts) < 2: continue 
+            
+            account = parts[0]
+            assoc_partition = parts[1]
+            
+            if assoc_partition and assoc_partition in real_partitions:
+                valid_accounts.add(account)
+
+        return sorted(list(valid_accounts))
+        
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return []
+
+# Slurm config item class definition
+class SlurmConfigItem:
+    def __init__(self, key, label, value, type_hint, description, flag, options_callback=None, choices=None):
+        self.key = key
+        self.label = label
+        self.value = value
+        # type_hint: 'str', 'int', 'bool', 'header', 'cycle'
+        self.type_hint = type_hint  
+        self.description = description
+        self.flag = flag
+        self.options_callback = options_callback 
+        self.choices = choices or [] # For 'cycle' type
+
+# Predefined Slurm config items
+SLURM_CONFIG_ITEMS = [
+    # Parallel run options
+    SlurmConfigItem(None, "Parallel Run Options", None, "header", "", None),
+    
+    SlurmConfigItem("job_name", "Job Name", "my_job", "str", "[--job-name] Name of the job allocation.", "--job-name"),
+    SlurmConfigItem("job_output", "Job Output", "$SLURM_JOB_ID-output.txt", "str", "[--output] Slurm output file name.", "--output"),
+    SlurmConfigItem("job_error", "Job Error", "$SLURM_JOB_ID-error.txt", "str", "[--error] Slurm error file name.", "--error"),
+    SlurmConfigItem("account", "Account", "default", "str", "[--account] Charge resources to specified account.", "--account", options_callback=get_slurm_accounts),
+    SlurmConfigItem("partition", "Partition", "standard", "str", "[--partition] Request a specific partition.", "--partition", options_callback=get_slurm_partitions),
+    
+    SlurmConfigItem("nodes", "Nodes", "", "int", "[--nodes] Total number of nodes.", "--nodes"),
+    SlurmConfigItem("ntasks", "Num of Tasks", "", "int", "[--ntasks] Total number of tasks.", "--ntasks"),
+    SlurmConfigItem("tasks_per_node", "Tasks per Node", "", "int", "[--ntasks-per-node] Number of tasks per node.", "--ntasks-per-node"),
+    SlurmConfigItem("cpus", "CPUs per Task", "", "int", "[--cpus-per-task] Number of CPU cores per task.", "--cpus-per-task"),
+    
+    SlurmConfigItem("cpu_freq", "CPU Frequency", "", "str", "[--cpu-freq] Requested CPU frequency (and governor).", "--cpu-freq"),
+    SlurmConfigItem("mem", "Memory", "", "int", "[--mem] Minimum amount of real memory.", "--mem"),
+    SlurmConfigItem("gres", "Generic resources", "", "str", "[--gres] Generic resources (like GPUs).", "--gres"),
+    SlurmConfigItem("time", "Time", "01:00:00", "str", "[--time] Limit on the total run time of the job allocation (HH:MM:SS).", "--time"),
+    
+    # Mail options
+    SlurmConfigItem("mail_user", "Mail User", "", "str", "[--mail-user] User to receive email notification of state changes.", "--mail-user"),
+    SlurmConfigItem("mail_type", "Mail Type", "", "cycle", "[--mail-type] Notify on state change. Press Enter to toggle [BEGIN / END / FAIL / ALL].", "--mail-type", choices=["", "BEGIN", "END", "FAIL", "ALL"]),
+    
+    # ml options
+    SlurmConfigItem("modules", "Environment Modules", "OpenMPI", "str", "Space-separated list of modules to load.", None),
+    SlurmConfigItem("command", "Commands", "srun ./exec", "str", "The command to execute via srun.", None),
+
+    # Consumable resources related options
+    SlurmConfigItem(None, "Consumable Resources Options", None, "header", "", None),
+
+    SlurmConfigItem("exclusive", "Exclusive Access", False, "bool", "[--exclusive] Allocate nodes in exclusive mode.", "--exclusive"),
+    SlurmConfigItem("mem_per_cpu", "Memory per CPU", "", "int", "[--mem-per-cpu] Maximum amount of real memory per allocated cpu required by the job.", "--mem-per-cpu"),
+
+    # Affinity/Multi-core options
+    SlurmConfigItem(None, "Affinity/Multi-core Options", None, "header", "", None),
+
+    SlurmConfigItem("sockets_per_node", "Sockets per Node", "", "int", "[--sockets-per-node] Number of sockets per node to allocate.", "--sockets-per-node"),
+    SlurmConfigItem("cores_per_socket", "Cores per Socket", "", "int", "[--cores-per-socket] Number of cores per socket to allocate.", "--cores-per-socket"),
+    SlurmConfigItem("threads_per_core", "Threads per Core", "", "int", "[--threads-per-core] Number of threads per core to allocate.", "--threads-per-core"),
+    SlurmConfigItem("ntasks_per_core", "Tasks per Core", "", "int", "[--ntasks-per-core] Number of tasks to invoke on each core", "--ntasks-per-core"),
+    SlurmConfigItem("ntasks_per_socket", "Tasks per Socket", "", "int", "[--ntasks-per-socket] Number of tasks to invoke on each socket", "--ntasks-per-socket"),
+    SlurmConfigItem("mem_bind", "Mem Bind", "", "str", "[--mem-bind] Bind memory to locality domains (ldom)", "--mem-bind"),
+    
+    # GPU scheduling options
+    SlurmConfigItem(None, "GPU Scheduling Options", None, "header", "", None),
+
+    SlurmConfigItem("cpus_per_gpu", "CPUs per GPU", "", "int", "[--cpus-per-gpu] Number of CPUs required per allocated GPU", "--cpus-per-gpu"),
+    SlurmConfigItem("gpus", "GPUs", "", "int", "[--gpus] Count of GPUs required for the job", "-G"),
+    SlurmConfigItem("gpu_bind", "GPU Bind", "", "str", "[--gpu-bind] Task to GPU binding options", "--gpu-bind"),
+    SlurmConfigItem("gpu_freq", "GPU Freq", "", "str", "[--gpu-freq] Frequency and voltage of GPUs", "--gpu-freq"),
+    SlurmConfigItem("gpus_per_node", "GPUs per Node", "", "int", "[--gpus-per-node] Number of GPUs required per allocated node", "--gpus-per-node"),
+    SlurmConfigItem("gpus_per_socket", "GPUs per Socket", "", "int", "[--gpus-per-socket] Number of GPUs required per allocated socket", "--gpus-per-socket"),
+    SlurmConfigItem("gpus_per_task", "GPUs per Task", "", "int", "[--gpus-per-task] Number of GPUs required per spawned task", "--gpus-per-task"),
+    SlurmConfigItem("mem_per_gpu", "Mem per GPU", "", "int", "[--mem-per-gpu] Real memory required per allocated GPU", "--mem-per-gpu"),
+    
+    # Additional Options
+    SlurmConfigItem(None, "Additional Options", None, "header", "", None),
+    
+    SlurmConfigItem("print_info", "Print Job Info", False, "bool", "Print job info (Job ID, Hostname, Timestamps) to stdout.", None),
+]
+
+# UI design
+
+def init_colors():
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_WHITE, -1)
+    curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_WHITE)
+    # Header Color (Cyan bold)
+    curses.init_pair(3, curses.COLOR_CYAN, -1)
+    
+    # Value Colors
+    curses.init_pair(10, curses.COLOR_GREEN, -1)   # Bool ON (Green)
+    curses.init_pair(11, curses.COLOR_RED, -1)     # Bool OFF (Red)
+    curses.init_pair(12, curses.COLOR_BLUE, -1)    # Numbers (Blue)
+    curses.init_pair(13, curses.COLOR_YELLOW, -1)  # Strings (Yellow)
+    curses.init_pair(14, curses.COLOR_MAGENTA, -1) # Menu Selection / Cycle (Pink)
+
+def get_value_color(item):
+    if item.type_hint == 'bool':
+        return curses.color_pair(10) if item.value else curses.color_pair(11)
+    elif item.options_callback:
+        return curses.color_pair(14)
+    elif item.type_hint == 'cycle':
+        return curses.color_pair(14)
+    elif item.type_hint == 'int':
+        return curses.color_pair(12) 
+    else:
+        return curses.color_pair(13) 
+
+def draw_interface(stdscr, items, current_idx, filename, scroll_offset):
+    h, w = stdscr.getmaxyx()
+    
+    # Title
+    stdscr.move(0, 0)
+    stdscr.clrtoeol()
+    title_line = " slurmgen - Interactive Slurm Job Script Generator (v0.1)"
+    stdscr.attron(curses.A_BOLD | curses.color_pair(1)) 
+    stdscr.addstr(0, 0, title_line)
+    stdscr.attroff(curses.A_BOLD | curses.color_pair(1))
+
+    # Logo
+    logo_lines = [
+    "     _                              ",
+    "  __| |_  _ _ _ _ __  __ _ ___ _ _  ",
+    " (_-< | || | '_| '  \/ _` / -_) ' \ ",
+    " /__/_|\_,_|_| |_|_|_\__, \___|_||_|",
+    "                     |___/          ",
+    ]
+    
+    current_row = 1
+    for line in logo_lines:
+        if current_row >= h - 4: break
+        start_x = 0 # Align Left
+        stdscr.move(current_row, 0)
+        stdscr.clrtoeol()
+        stdscr.addstr(current_row, start_x, line, curses.color_pair(1))
+        current_row += 1
+    
+    # Output filename
+    current_row += 1 
+    stdscr.move(current_row, 0)
+    stdscr.clrtoeol()
+    output_line = " Output: {}".format(filename)
+    stdscr.attron(curses.A_BOLD | curses.color_pair(1))
+    stdscr.addstr(current_row, 0, output_line)
+    stdscr.attroff(curses.A_BOLD | curses.color_pair(1))
+
+    # Spacer
+    current_row += 1
+    stdscr.move(current_row, 0)
+    stdscr.clrtoeol()
+    current_row += 1
+    
+    list_start_row = current_row
+
+    # Configuration List
+    max_label_len = max(len(item.label) for item in items if item.type_hint != 'header')
+    gap_len = 2 
+    val_col_start = 1 + max_label_len + gap_len 
+    
+    draw_row = list_start_row
+    
+    last_visible_idx = scroll_offset
+    current_item_scr_y = -1
+
+    # Loop
+    for idx in range(scroll_offset, len(items)):
+        item = items[idx]
+        
+        # Stop at footer area
+        if draw_row >= h - 4: 
+            break
+        
+        last_visible_idx = idx
+
+        stdscr.move(draw_row, 0)
+        stdscr.clrtoeol()
+        
+        # Section Header
+        if item.type_hint == 'header':
+            # Add spacing before next headers
+            if idx > 0 and draw_row > list_start_row:
+                draw_row += 1
+                if draw_row >= h - 4: break
+                stdscr.move(draw_row, 0)
+                stdscr.clrtoeol()
+            
+            stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
+            stdscr.addstr(draw_row, 1, "[ {} ]".format(item.label))
+            stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
+            
+            draw_row += 1
+            continue
+
+        # Save screen position if this is the selected item
+        if idx == current_idx:
+            current_item_scr_y = draw_row
+
+        # Print items
+        label = item.label
+        if item.type_hint == 'bool':
+            val_str = "ON" if item.value else "OFF"
+        else:
+            val_str = str(item.value)
+        
+        if val_str == "": val_str = ""
+
+        padding_needed = max_label_len - len(label)
+        val_color = get_value_color(item)
+
+        if idx == current_idx:
+            # Highlight label
+            stdscr.attron(curses.color_pair(2))
+            stdscr.addstr(draw_row, 1, label)
+            stdscr.attroff(curses.color_pair(2))
+            
+            # Gap
+            stdscr.attron(curses.color_pair(1))
+            stdscr.addstr(" " * (padding_needed + gap_len)) 
+            stdscr.attroff(curses.color_pair(1))
+
+            # Value Cursor
+            if not val_str:
+                stdscr.attron(curses.color_pair(2))
+                stdscr.addstr(" ")
+                stdscr.attroff(curses.color_pair(2))
+            else:
+                stdscr.attron(curses.color_pair(2))
+                stdscr.addstr(val_str[0])
+                stdscr.attroff(curses.color_pair(2))
+                
+                if len(val_str) > 1:
+                    stdscr.attron(val_color)
+                    stdscr.addstr(val_str[1:])
+                    stdscr.attroff(val_color)
+        else:
+            stdscr.attron(curses.color_pair(1))
+            stdscr.addstr(draw_row, 1, label)
+            stdscr.addstr(" " * (padding_needed + gap_len))
+            stdscr.attroff(curses.color_pair(1))
+            
+            if val_str:
+                stdscr.attron(val_color)
+                stdscr.addstr(val_str)
+                stdscr.attroff(val_color)
+            
+        draw_row += 1
+
+    # Description Footer
+    selected_item = items[current_idx]
+    
+    desc_row = h - 4
+    stdscr.move(desc_row, 0)
+    stdscr.clrtoeol()
+    
+    desc_text = "{}: {}".format(selected_item.label, selected_item.description)
+    padding = w - len(desc_text)
+    if padding > 0:
+        desc_text += " " * padding
+    else:
+        desc_text = desc_text[:w-1] 
+
+    stdscr.attron(curses.color_pair(2)) 
+    stdscr.addstr(desc_text)
+    stdscr.attroff(curses.color_pair(2))
+    
+    # Navigation Keys
+    stdscr.move(h - 2, 0)
+    stdscr.clrtoeol()
+    stdscr.move(h - 1, 0)
+    stdscr.clrtoeol()
+    
+    cmds = "Keys: [enter] Edit/Select  [g] Generate  [q] Quit\n      [arrows \u2191\u2193] Move"
+    stdscr.attron(curses.color_pair(1))
+    stdscr.addstr(h-2, 0, cmds)
+    stdscr.attroff(curses.color_pair(1))
+
+    stdscr.refresh()
+    
+    # Return layout info including scroll helpers
+    return val_col_start, current_item_scr_y, last_visible_idx
+
+def draw_edit_footer(stdscr):
+    h, w = stdscr.getmaxyx()
+    stdscr.move(h - 2, 0)
+    stdscr.clrtoeol()
+    stdscr.move(h - 1, 0)
+    stdscr.clrtoeol()
+    
+    msg1 = "Editing option, press [enter] to confirm"
+    msg2 = "                press [esc] to cancel"
+    
+    stdscr.attron(curses.color_pair(1))
+    stdscr.addstr(h - 2, 0, msg1)
+    stdscr.addstr(h - 1, 0, msg2)
+    stdscr.attroff(curses.color_pair(1))
+    stdscr.refresh()
+
+def draw_menu_footer(stdscr):
+    h, w = stdscr.getmaxyx()
+    stdscr.move(h - 2, 0)
+    stdscr.clrtoeol()
+    stdscr.move(h - 1, 0)
+    stdscr.clrtoeol()
+    
+    msg1 = "Select option,  press [enter] to confirm"
+    msg2 = "                press [esc] to cancel, use [arrows \u2191\u2193] to navigate"
+    
+    stdscr.attron(curses.color_pair(1))
+    stdscr.addstr(h - 2, 0, msg1)
+    stdscr.addstr(h - 1, 0, msg2)
+    stdscr.attroff(curses.color_pair(1))
+    stdscr.refresh()
+
+# Popup Menu for Account, Partitions
+
+def show_popup_menu(stdscr, title, options):
+    if not options: return None
+    
+    draw_menu_footer(stdscr)
+
+    is_split = False
+    is_tuple = isinstance(options[0], tuple)
+    
+    if is_tuple and isinstance(options[0][0], tuple):
+        is_split = True
+        
+    def get_width_calc_str(opt):
+        if is_split:
+            return opt[0][0] + "  " + opt[0][1]
+        elif is_tuple:
+            return opt[0]
+        else:
+            return opt
+
+    h, w = stdscr.getmaxyx()
+    box_h = min(len(options) + 4, h - 4)
+    max_opt_len = max(len(str(get_width_calc_str(o))) for o in options)
+    box_w = max(len(title), max_opt_len) + 6
+    box_w = min(box_w, w - 4)
+    
+    start_y = (h - box_h) // 2
+    start_x = (w - box_w) // 2
+    
+    win = curses.newwin(box_h, box_w, start_y, start_x)
+    win.keypad(True)
+    win.bkgd(' ', curses.color_pair(1))
+    
+    current_idx = 0
+    offset = 0  
+    
+    while True:
+        win.attron(curses.color_pair(1))
+        win.box()
+        win.addstr(0, 2, " {} ".format(title))
+        win.attroff(curses.color_pair(1))
+        
+        inner_h = box_h - 2
+        
+        for i in range(inner_h):
+            opt_idx = i + offset
+            if opt_idx >= len(options): break
+            
+            row = i + 1
+            win.addstr(row, 1, " " * (box_w - 2)) 
+            
+            attr = curses.color_pair(2) if opt_idx == current_idx else curses.color_pair(1)
+            win.attron(attr)
+            
+            if is_split:
+                left_text = options[opt_idx][0][0]
+                right_text = options[opt_idx][0][1]
+                win.addstr(row, 2, left_text)
+                x_pos = box_w - 2 - len(right_text)
+                if x_pos > 2 + len(left_text):
+                    win.addstr(row, x_pos, right_text)
+            else:
+                item_str = str(get_width_calc_str(options[opt_idx]))[:box_w-4]
+                win.addstr(row, 2, "{:<{}}".format(item_str, box_w-4))
+                
+            win.attroff(attr)
+        
+        win.refresh()
+        key = win.getch()
+        
+        if key == curses.KEY_UP:
+            if current_idx > 0:
+                current_idx -= 1
+                if current_idx < offset: offset -= 1
+        elif key == curses.KEY_DOWN:
+            if current_idx < len(options) - 1:
+                current_idx += 1
+                if current_idx >= offset + inner_h: offset += 1
+        elif key in [10, 13]: 
+            if is_split:
+                return options[current_idx][1]
+            elif is_tuple:
+                return options[current_idx][1]
+            else:
+                return options[current_idx]
+        elif key == 27 or key == ord('q'): 
+            return None
+
+def edit_value_in_place(stdscr, item, row, col_start):
+    curses.curs_set(1)
+    draw_edit_footer(stdscr) 
+    
+    current_str = str(item.value)
+    chars = list(current_str)
+    val_color = get_value_color(item)
+    exit_action = None
+    cursor_idx = len(chars) # for left/right cursor tracking
+
+    while True:
+        stdscr.move(row, col_start)
+        stdscr.clrtoeol()
+        
+        stdscr.attron(val_color)
+        stdscr.addstr("".join(chars))
+        stdscr.attroff(val_color)
+        
+        stdscr.move(row, col_start + cursor_idx)
+        stdscr.refresh()
+        
+        key = stdscr.getch()
+        
+        if key in [10, 13]: 
+            break
+        elif key == 27: 
+            return None 
+        elif key == curses.KEY_UP:
+            exit_action = 'UP'
+            break
+        elif key == curses.KEY_DOWN:
+            exit_action = 'DOWN'
+            break
+        elif key == curses.KEY_LEFT:
+            if cursor_idx > 0:
+                cursor_idx -= 1
+        elif key == curses.KEY_RIGHT:
+            if cursor_idx < len(chars):
+                cursor_idx += 1
+        elif key in [curses.KEY_BACKSPACE, 127, 8]:
+            if cursor_idx > 0:
+                chars.pop(cursor_idx - 1)
+                cursor_idx -= 1
+        elif key == curses.KEY_DC: 
+            if cursor_idx < len(chars):
+                chars.pop(cursor_idx)
+        elif 32 <= key <= 126:
+            chars.insert(cursor_idx, chr(key))
+            cursor_idx += 1
+            
+    new_val = "".join(chars)
+    if item.type_hint == 'int':
+        if new_val.strip() == "":
+            item.value = ""
+        else:
+            try:
+                item.value = int(new_val)
+            except:
+                pass 
+    else:
+        item.value = new_val
+        
+    curses.curs_set(0)
+    return exit_action
+
+# File generator
+
+def generate_slurm_file(filename):
+    # Find the print_info switch value
+    print_info_item = next((x for x in SLURM_CONFIG_ITEMS if x.key == "print_info"), None)
+    do_print_info = print_info_item and print_info_item.value
+
+    with open(filename, 'w') as f:
+        f.write("#!/bin/bash\n")
+        
+        # SBATCH params
+        for item in SLURM_CONFIG_ITEMS:
+            if item.type_hint == 'header': continue
+            if item.flag:
+                if item.type_hint == 'bool':
+                    if item.value: f.write("#SBATCH {}\n".format(item.flag))
+                elif str(item.value).strip() != "":
+                    f.write("#SBATCH {}={}\n".format(item.flag, item.value))
+        
+        # Optional Job Info Start
+        if do_print_info:
+            f.write("\n# Print job information\n")
+            f.write('echo "Job started at: $(date)"\n')
+            f.write('echo "Running on node: $(hostname)"\n')
+            f.write('echo "Job ID: $SLURM_JOB_ID"\n')
+            f.write('echo "Partition: $SLURM_JOB_PARTITION"\n')
+
+        modules = next((x for x in SLURM_CONFIG_ITEMS if x.key == "modules"), None)
+        if modules and str(modules.value).strip():
+            f.write("\n# Environment Modules\n")
+            f.write("module purge\n")
+            f.write("module load {}\n".format(modules.value))
+            
+        f.write("\n# Execution\n")
+        cmd = next((x for x in SLURM_CONFIG_ITEMS if x.key == "command"), None)
+        if cmd and str(cmd.value).strip():
+            f.write("{}\n".format(cmd.value))
+            
+        # Optional Job Info End
+        if do_print_info:
+            f.write("\n# Print completion time\n")
+            f.write('echo "Job finished at: $(date)"\n')
+
+# Main function
+
+def main(stdscr):
+    init_colors()
+    try: curses.curs_set(0)
+    except: pass
+    
+    current_row = 1 
+    filename = ARGS.path
+    stdscr.clear()
+    
+    scroll_offset = 0
+
+    while True:
+        # Adjust scroll if current item is above viewport
+        if current_row < scroll_offset:
+            scroll_offset = current_row
+            if scroll_offset > 0 and SLURM_CONFIG_ITEMS[scroll_offset - 1].type_hint == 'header':
+                scroll_offset -= 1
+
+        # Draw Interface
+        val_col_start, current_item_scr_y, last_visible_idx = draw_interface(stdscr, SLURM_CONFIG_ITEMS, current_row, filename, scroll_offset)
+        
+        # Adjust scroll if current item is below viewport
+        if current_row > last_visible_idx:
+            scroll_offset += 1
+            continue # Redraw immediately
+        
+        key = stdscr.getch()
+
+        if key == curses.KEY_UP:
+            if current_row > 0:
+                current_row -= 1
+                while current_row > 0 and SLURM_CONFIG_ITEMS[current_row].type_hint == 'header':
+                    current_row -= 1
+                if current_row == 0 and SLURM_CONFIG_ITEMS[0].type_hint == 'header':
+                    current_row = 1
+
+        elif key == curses.KEY_DOWN:
+            if current_row < len(SLURM_CONFIG_ITEMS) - 1:
+                current_row += 1
+                while current_row < len(SLURM_CONFIG_ITEMS) - 1 and SLURM_CONFIG_ITEMS[current_row].type_hint == 'header':
+                    current_row += 1
+        
+        elif key == curses.KEY_ENTER or key in [10, 13]:
+            item = SLURM_CONFIG_ITEMS[current_row]
+            
+            if item.options_callback:
+                stdscr.attron(curses.color_pair(2))
+                stdscr.addstr(current_item_scr_y, val_col_start, " Loading... ")
+                stdscr.attroff(curses.color_pair(2))
+                stdscr.refresh()
+                
+                opts = item.options_callback()
+                
+                if opts:
+                    title = "Select {}".format(item.label)
+                    if item.key == 'partition':
+                        title += " (Idle/Total) TimeLimit"
+                        
+                    selection = show_popup_menu(stdscr, title, opts)
+                    if selection: item.value = selection
+                    stdscr.clear()
+                else:
+                    action = edit_value_in_place(stdscr, item, current_item_scr_y, val_col_start)
+                    # Navigation after edit
+                    if action == 'UP':
+                         current_row = max(1, current_row - 1)
+                         while SLURM_CONFIG_ITEMS[current_row].type_hint == 'header': current_row -= 1
+                    elif action == 'DOWN':
+                         current_row = min(len(SLURM_CONFIG_ITEMS)-1, current_row + 1)
+                         while SLURM_CONFIG_ITEMS[current_row].type_hint == 'header': current_row += 1
+            
+            elif item.type_hint == 'cycle':
+                if not item.choices:
+                    pass
+                elif item.value not in item.choices:
+                    item.value = item.choices[0]
+                else:
+                    idx = item.choices.index(item.value)
+                    item.value = item.choices[(idx + 1) % len(item.choices)]
+                    
+            elif item.type_hint == 'bool':
+                item.value = not item.value
+            else:
+                action = edit_value_in_place(stdscr, item, current_item_scr_y, val_col_start)
+                if action == 'UP':
+                        current_row = max(1, current_row - 1)
+                        while SLURM_CONFIG_ITEMS[current_row].type_hint == 'header': current_row -= 1
+                elif action == 'DOWN':
+                        current_row = min(len(SLURM_CONFIG_ITEMS)-1, current_row + 1)
+                        while SLURM_CONFIG_ITEMS[current_row].type_hint == 'header': current_row += 1
+
+        elif key == ord('g'):
+            generate_slurm_file(filename)
+            h, w = stdscr.getmaxyx()
+            msg = " Generated {}! ".format(filename)
+            stdscr.attron(curses.color_pair(2))
+            stdscr.addstr(h//2, (w-len(msg))//2, msg)
+            stdscr.attroff(curses.color_pair(2))
+            stdscr.refresh()
+            curses.napms(800)
+            break
+
+        elif key == ord('q'):
+            break
+
+if __name__ == "__main__":
+    os.environ.setdefault('ESCDELAY', '25')
+    
+    parser = argparse.ArgumentParser(description="Interactive Slurm Script Generator")
+    parser.add_argument("path", nargs="?", default="slurm-job-example.sh", help="Output path")
+    ARGS = parser.parse_args()
+    
+    ARGS.path = os.path.abspath(ARGS.path)
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        sys.exit(0)
